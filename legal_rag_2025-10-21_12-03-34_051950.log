@@ -1,0 +1,30 @@
+2025-10-21 12:03:34 | INFO | Initializing Legal RAG System...
+2025-10-21 12:03:34 | INFO | Loading embedding model: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+2025-10-21 12:03:38 | INFO | Initializing ChromaDB...
+2025-10-21 12:03:39 | INFO | Created/accessed collection: hindi_glossary
+2025-10-21 12:03:39 | INFO | Created/accessed collection: telugu_glossary
+2025-10-21 12:03:39 | INFO | Created/accessed collection: tamil_glossary
+2025-10-21 12:03:39 | INFO | Created/accessed collection: kannada_glossary
+2025-10-21 12:03:39 | INFO | Created/accessed collection: malayalam_glossary
+2025-10-21 12:03:39 | INFO | Created/accessed collection: government_orders
+2025-10-21 12:03:39 | INFO | Created/accessed collection: legal_patterns
+2025-10-21 12:03:39 | INFO | Legal RAG System initialized successfully!
+2025-10-21 12:04:10 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:04:26 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:04:27 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:04:28 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:04:29 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:04:30 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:04:31 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:04:33 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:04:36 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:04:40 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:06:29 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:06:30 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:06:31 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:06:32 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:06:32 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:06:33 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:06:40 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:06:42 | WARNING | Language te not supported for pattern extraction
+2025-10-21 12:07:34 | WARNING | Language te not supported for pattern extraction
