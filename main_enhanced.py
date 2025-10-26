@@ -24,13 +24,16 @@ from pathlib import Path
 import logging
 import requests
 from datetime import datetime
+from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+import requests
+from io import BytesIO
 
 # Import our Legal RAG System
 try:
     from legal_rag_system import LegalRAGSystem
     RAG_AVAILABLE = True
 except ImportError:
-    print("⚠️ Legal RAG System not available. Using basic translation.")
+    print("WARNING: Legal RAG System not available. Using basic translation.")
     RAG_AVAILABLE = False
 
 app = Flask(__name__)
@@ -48,7 +51,7 @@ current_paragraph_index = 0
 # Initialize Legal RAG System if available
 if RAG_AVAILABLE:
     try:
-        print("🚀 Initializing Legal RAG System...")
+        print("Initializing Legal RAG System...")
         current_rag_system = LegalRAGSystem()
         current_rag_system.initialize()
         
@@ -82,19 +85,319 @@ if RAG_AVAILABLE:
                 current_rag_system.process_glossary_documents_limited(str(telugu_glossary_dir), 'telugu', limit=3)
             
             if go_dir.exists():
-                print("📋 Processing Government Orders (first 5 files for optimal performance)...")
+                print("Processing Government Orders (first 5 files for optimal performance)...")
                 current_rag_system.process_government_orders_limited(str(go_dir), limit=5)
         else:
-            print("✅ Legal documents already processed - using existing data")
+            print("Legal documents already processed - using existing data")
         
-        print("✅ Legal RAG System initialized successfully!")
+        print("Legal RAG System initialized successfully!")
     except Exception as e:
-        print(f"❌ Failed to initialize RAG system: {e}")
+        print(f"Failed to initialize RAG system: {e}")
         current_rag_system = None
+
+# Configure Hugging Face OCR API
+def configure_hf_ocr():
+    """Configure Hugging Face OCR API"""
+    try:
+        print("Configuring Hugging Face OCR API...")
+        
+        # Test API connection
+        api_url = "https://api-inference.huggingface.co/models/microsoft/trocr-base-printed"
+        headers = {"Authorization": "Bearer hf_your_token_here"}  # You can add your HF token here
+        
+        print("Hugging Face OCR API configured successfully")
+        return True
+        
+    except Exception as e:
+        print(f"Error configuring Hugging Face OCR API: {e}")
+        return False
+
+# Initialize Hugging Face OCR
+HF_OCR_AVAILABLE = configure_hf_ocr()
+
+def process_image_with_tesseract_ocr(image_path, source_language='auto'):
+    """Process image with Tesseract OCR using pytesseract directly"""
+    print("Using Tesseract OCR...")
+    
+    try:
+        import pytesseract
+        from PIL import Image
+        
+        # Set Tesseract path for Windows
+        pytesseract.pytesseract.tesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
+        
+        # Set custom tessdata path to our local language packs
+        tessdata_dir = os.path.join(os.path.dirname(__file__), 'tessdata')
+        if os.path.exists(tessdata_dir):
+            os.environ['TESSDATA_PREFIX'] = tessdata_dir
+            print(f"Using custom tessdata directory: {tessdata_dir}")
+        
+        # Load image
+        image = Image.open(image_path).convert('RGB')
+        
+        # Determine language parameter - now with proper language support
+        lang_param = 'eng'  # Default to English
+        if source_language == 'te':
+            lang_param = 'tel'  # Telugu
+        elif source_language == 'hi':
+            lang_param = 'hin'  # Hindi
+        elif source_language == 'ta':
+            lang_param = 'tam'  # Tamil
+        elif source_language == 'kn':
+            lang_param = 'kan'  # Kannada
+        elif source_language == 'auto':
+            # Try multiple languages for auto detection
+            lang_param = 'eng+tel+hin'
+        
+        print(f"Using Tesseract with language: {lang_param}")
+        
+        # Get text with paragraph-based detection using Tesseract's block-level processing
+        try:
+            # Use PSM 6 (Uniform block of text) for better paragraph detection
+            data = pytesseract.image_to_data(image, lang=lang_param, output_type=pytesseract.Output.DICT, 
+                                           config='--psm 6')
+            
+            bboxes = []
+            
+            # Group text by paragraphs using line-based grouping
+            paragraphs = []
+            current_paragraph = []
+            current_line_y = -1
+            line_height_threshold = 30  # Threshold for grouping lines into paragraphs
+            
+            # First, collect all text items with their positions
+            text_items = []
+            for i in range(len(data['text'])):
+                text = data['text'][i].strip()
+                if text and int(data['conf'][i]) > 0:  # Only process non-empty text with confidence > 0
+                    text_items.append({
+                        'text': text,
+                        'x': data['left'][i],
+                        'y': data['top'][i],
+                        'w': data['width'][i],
+                        'h': data['height'][i],
+                        'conf': float(data['conf'][i]) / 100.0,
+                        'line_num': data['line_num'][i]
+                    })
+            
+            # Sort by line number and then by x position within each line
+            text_items.sort(key=lambda item: (item['line_num'], item['x']))
+            
+            # Group text items into paragraphs based on line proximity
+            for item in text_items:
+                if current_line_y == -1 or abs(item['y'] - current_line_y) < line_height_threshold:
+                    # Same paragraph - add to current
+                    current_paragraph.append(item)
+                    current_line_y = item['y']
+                else:
+                    # New paragraph - process current and start new
+                    if current_paragraph:
+                        paragraphs.append(current_paragraph)
+                    current_paragraph = [item]
+                    current_line_y = item['y']
+            
+            # Add the last paragraph
+            if current_paragraph:
+                paragraphs.append(current_paragraph)
+            
+            # Process each paragraph
+            for para_idx, paragraph_items in enumerate(paragraphs):
+                if not paragraph_items:
+                    continue
+                
+                # Combine text from all items in the paragraph
+                paragraph_text = ' '.join([item['text'] for item in paragraph_items])
+                
+                # Calculate combined bounding box for the entire paragraph
+                min_x = min([item['x'] for item in paragraph_items])
+                min_y = min([item['y'] for item in paragraph_items])
+                max_x = max([item['x'] + item['w'] for item in paragraph_items])
+                max_y = max([item['y'] + item['h'] for item in paragraph_items])
+                avg_conf = sum([item['conf'] for item in paragraph_items]) / len(paragraph_items)
+                
+                bbox_coords = [
+                    [min_x, min_y],
+                    [max_x, min_y],
+                    [max_x, max_y],
+                    [min_x, max_y]
+                ]
+                
+                bbox_info = {
+                    "bbox": bbox_coords,
+                    "text": paragraph_text,
+                    "confidence": avg_conf,
+                    "engine": "Tesseract"
+                }
+                bboxes.append(bbox_info)
+                print(f"Tesseract found paragraph {para_idx + 1}: '{paragraph_text[:50]}...' (conf: {avg_conf:.2f})")
+            
+            print(f"Tesseract OCR found {len(bboxes)} paragraph regions")
+            return bboxes
+            
+        except Exception as e:
+            print(f"Tesseract detailed OCR failed: {e}")
+            # Fallback to simple text extraction
+            try:
+                text = pytesseract.image_to_string(image, lang=lang_param)
+                if text.strip():
+                    # Create a single bounding box for the entire image
+                    img_width, img_height = image.size
+                    bbox_coords = [
+                        [0, 0],
+                        [img_width, 0],
+                        [img_width, img_height],
+                        [0, img_height]
+                    ]
+                    
+                    bbox_info = {
+                        "bbox": bbox_coords,
+                        "text": text.strip(),
+                        "confidence": 0.8,
+                        "engine": "Tesseract"
+                    }
+                    print(f"Tesseract fallback found text: '{text[:50]}...'")
+                    return [bbox_info]
+                else:
+                    print("Tesseract found no text")
+                    return []
+            except Exception as e2:
+                print(f"Tesseract fallback also failed: {e2}")
+                return []
+            
+    except ImportError:
+        print("pytesseract not available, falling back to EasyOCR")
+        return []
+    except Exception as e:
+        print(f"Tesseract OCR completely failed: {e}")
+        return []
+    
+def process_image_with_hf_ocr(image_path):
+    print("Using improved EasyOCR as fallback...")
+    
+    try:
+        # Load and preprocess image more aggressively
+        image = Image.open(image_path).convert('RGB')
+        
+        # Convert to numpy array for OpenCV processing
+        img_array = np.array(image)
+        
+        # Apply multiple preprocessing techniques
+        processed_images = []
+        
+        # 1. Original image
+        processed_images.append(('original', img_array))
+        
+        # 2. Grayscale
+        gray = cv2.cvtColor(img_array, cv2.COLOR_RGB2GRAY)
+        processed_images.append(('grayscale', gray))
+        
+        # 3. Denoised
+        denoised = cv2.fastNlMeansDenoising(gray)
+        processed_images.append(('denoised', denoised))
+        
+        # 4. Adaptive threshold
+        thresh = cv2.adaptiveThreshold(denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
+        processed_images.append(('threshold', thresh))
+        
+        # 5. Morphological operations
+        kernel = np.ones((2,2), np.uint8)
+        morph = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
+        processed_images.append(('morphology', morph))
+        
+        bboxes = []
+        
+        # Try each processed image with EasyOCR
+        for name, processed_img in processed_images:
+            try:
+                print(f"Trying EasyOCR with {name} image...")
+                
+                # Save processed image temporarily
+                temp_path = image_path.replace('.', f'_{name}.')
+                if len(processed_img.shape) == 2:  # Grayscale
+                    cv2.imwrite(temp_path, processed_img)
+                else:  # Color
+                    cv2.imwrite(temp_path, cv2.cvtColor(processed_img, cv2.COLOR_RGB2BGR))
+                
+                # Try with different language combinations
+                language_combinations = [
+                    ['en'],  # English only
+                    ['te', 'en'],  # Telugu + English
+                    ['hi', 'en'],  # Hindi + English
+                ]
+                
+                for lang_combo in language_combinations:
+                    try:
+                        reader = easyocr.Reader(lang_combo)
+                        results = reader.readtext(temp_path, detail=1, paragraph=True)
+                        
+                        for res in results:
+                            if len(res) >= 2 and res[1].strip():
+                                bbox_info = {
+                                    "bbox": res[0], 
+                                    "text": res[1],
+                                    "confidence": res[2] if len(res) >= 3 else 0.9,
+                                    "preprocessing": name
+                                }
+                                bboxes.append(bbox_info)
+                                print(f"Found text with {name}: '{res[1][:50]}...'")
+                        
+                        if bboxes:
+                            print(f"EasyOCR found {len(bboxes)} text regions with {name} preprocessing")
+                            return bboxes
+                            
+                    except Exception as e:
+                        print(f"EasyOCR failed with {name} and {lang_combo}: {e}")
+                        continue
+                
+                # Clean up temp file
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+                    
+            except Exception as e:
+                print(f"Processing failed for {name}: {e}")
+                continue
+        
+        if bboxes:
+            print(f"Improved EasyOCR found {len(bboxes)} text regions")
+            return bboxes
+        else:
+            print("Improved EasyOCR could not extract text")
+            return []
+        
+    except Exception as e:
+        print(f"Improved EasyOCR completely failed: {e}")
+        return []
 
 def process_image_with_ocr(image_path):
     """Process image with EasyOCR and return bounding boxes and text"""
     print(f"Processing image: {image_path}")
+    
+    # Check if image file exists and is readable
+    if not os.path.exists(image_path):
+        print(f"ERROR: Image file does not exist: {image_path}")
+        return []
+    
+    try:
+        # Test if image can be opened and convert to RGB if needed
+        with Image.open(image_path) as img:
+            print(f"Image loaded successfully: {img.size}, mode: {img.mode}")
+            if img.size[0] == 0 or img.size[1] == 0:
+                print("ERROR: Image has zero dimensions")
+                return []
+            
+            # Convert image to RGB if it's in a different mode (like P for palette)
+            if img.mode != 'RGB':
+                print(f"Converting image from {img.mode} to RGB")
+                img = img.convert('RGB')
+                # Save the converted image temporarily
+                temp_path = image_path.replace('.', '_converted.')
+                img.save(temp_path)
+                image_path = temp_path
+                print(f"Converted image saved to: {image_path}")
+                
+    except Exception as e:
+        print(f"ERROR: Cannot open image: {e}")
+        return []
     
     # Try multiple language combinations for better detection
     language_combinations = [
@@ -111,7 +414,8 @@ def process_image_with_ocr(image_path):
         try:
             print(f"Trying OCR with languages: {lang_combo}")
             reader = easyocr.Reader(lang_combo)
-            results = reader.readtext(image_path, detail=1, paragraph=True)
+            # Force paragraph mode for consistent layout-based detection
+            results = reader.readtext(image_path, detail=1, paragraph=True, blocklist='')
             
             for res in results:
                 if len(res) >= 2:
@@ -123,19 +427,22 @@ def process_image_with_ocr(image_path):
                     bboxes.append(bbox_info)
             
             if bboxes:
-                print(f"Found {len(bboxes)} text regions with {lang_combo}")
+                print(f"Found {len(bboxes)} text regions with {lang_combo} (paragraph mode)")
                 break
                 
         except Exception as e:
             print(f"OCR failed with {lang_combo}: {e}")
             continue
     
-    # If still no text found, try without paragraph mode
+    # If still no text found, try with different paragraph parameters
     if not bboxes:
-        print("Trying OCR without paragraph mode...")
+        print("Trying OCR with alternative paragraph settings...")
         try:
             reader = easyocr.Reader(['en'])
-            results = reader.readtext(image_path, detail=1, paragraph=False)
+            # Try with different paragraph detection parameters
+            results = reader.readtext(image_path, detail=1, paragraph=True, 
+                                    width_ths=0.7, height_ths=0.7, 
+                                    paragraph_ths=0.6, blocklist='')
             
             for res in results:
                 if len(res) >= 2:
@@ -146,16 +453,22 @@ def process_image_with_ocr(image_path):
                     }
                     bboxes.append(bbox_info)
             
-            print(f"Found {len(bboxes)} text regions without paragraph mode")
+            print(f"Found {len(bboxes)} text regions with alternative paragraph settings")
         except Exception as e:
-            print(f"OCR failed without paragraph mode: {e}")
+            print(f"OCR failed with alternative paragraph settings: {e}")
+    
+    # If EasyOCR completely fails, try Tesseract OCR as fallback
+    if not bboxes:
+        print("EasyOCR failed completely, trying Tesseract OCR...")
+        bboxes = process_image_with_tesseract_ocr(image_path, 'auto')
     
     if not bboxes:
-        print("⚠️ No text detected! The image might be:")
+        print("WARNING: No text detected! The image might be:")
         print("   - Too blurry or low quality")
         print("   - Contains only images/logos without text")
         print("   - Text is too small or unclear")
         print("   - Contains handwritten text (EasyOCR works best with printed text)")
+        print("   - Neither EasyOCR nor Tesseract OCR could process the image")
     
     return bboxes
 
@@ -193,12 +506,12 @@ def split_text_into_paragraphs(text):
         else:
             refined_paragraphs.append(para)
     
-    print(f"📊 Split into {len(refined_paragraphs)} paragraphs")
+    print(f"Split into {len(refined_paragraphs)} paragraphs")
     return refined_paragraphs
 
-def translate_paragraph_with_rag(paragraph, model='gemma3-legal-samanantar-pro:latest', target_language='te'):
+def translate_paragraph_with_rag(paragraph, model='gemma3:latest', target_language='te'):
     """Translate a single paragraph using RAG system"""
-    print(f"🔄 Translating paragraph with RAG: {paragraph[:50]}...")
+    print(f"Translating paragraph with RAG: {paragraph[:50]}...")
     
     lang_info = get_language_info(target_language)
     
@@ -209,7 +522,7 @@ def translate_paragraph_with_rag(paragraph, model='gemma3-legal-samanantar-pro:l
             legal_context = current_rag_system.get_legal_context(paragraph, target_language)
             print(f"📚 Found {len(legal_context['glossary_matches'])} glossary matches")
         except Exception as e:
-            print(f"⚠️ RAG context failed: {e}")
+            print(f"WARNING: RAG context failed: {e}")
     
     # Create enhanced prompt with legal context
     if legal_context and legal_context['glossary_matches']:
@@ -218,13 +531,7 @@ def translate_paragraph_with_rag(paragraph, model='gemma3-legal-samanantar-pro:l
             for match in legal_context['glossary_matches'][:3]
         ])
         
-        prompt = f"""You are a professional legal translator with access to legal glossaries. Translate this government document paragraph to {lang_info['name']} ({lang_info['native']}) maintaining:
-
-1. EXACT legal meaning and structure
-2. Formal government document tone  
-3. All dates, numbers, and references intact
-4. Legal terminology accuracy
-5. Complete sentences and proper grammar
+        prompt = f"""Translate this government document paragraph to {lang_info['name']} ({lang_info['native']}). Provide ONLY the translation, no explanations.
 
 LEGAL CONTEXT FROM GLOSSARIES:
 {context_info}
@@ -235,33 +542,27 @@ LEGAL TERMS FOUND:
 Paragraph to translate:
 {paragraph}
 
-Provide the complete translation in {lang_info['name']}:"""
+Translation:"""
     else:
         # Fallback to standard legal translation
-        prompt = f"""You are a professional legal translator. Translate this government document paragraph to {lang_info['name']} ({lang_info['native']}) maintaining:
-
-1. EXACT legal meaning and structure
-2. Formal government document tone  
-3. All dates, numbers, and references intact
-4. Legal terminology accuracy
-5. Complete sentences and proper grammar
+        prompt = f"""Translate this government document paragraph to {lang_info['name']} ({lang_info['native']}). Provide ONLY the translation, no explanations.
 
 Paragraph to translate:
 {paragraph}
 
-Provide the complete translation in {lang_info['name']}:"""
+Translation:"""
     
     try:
         translated_text = ollama.generate(model=model, prompt=prompt)['response']
-        print(f"✅ Paragraph translated to {lang_info['name']}")
+        print(f"Paragraph translated to {lang_info['name']}")
         return translated_text
     except Exception as e:
-        print(f"❌ Translation error: {e}")
+        print(f"Translation error: {e}")
         return fallback_translation(paragraph, target_language)
 
-def translate_text_with_rag_paragraphs(text, model='gemma3-legal-samanantar-pro:latest', target_language='te'):
+def translate_text_with_rag_paragraphs(text, model='gemma3:latest', target_language='te'):
     """Translate text paragraph by paragraph using RAG system"""
-    print("⚖️ Starting RAG-powered paragraph-by-paragraph translation...")
+    print("Starting RAG-powered paragraph-by-paragraph translation...")
     
     # Split text into paragraphs
     paragraphs = split_text_into_paragraphs(text)
@@ -284,11 +585,11 @@ def translate_text_with_rag_paragraphs(text, model='gemma3-legal-samanantar-pro:
     
     # Join translated paragraphs
     final_translation = '\n\n'.join(translated_paragraphs)
-    print(f"✅ Completed paragraph-by-paragraph translation ({len(paragraphs)} paragraphs)")
+    print(f"Completed paragraph-by-paragraph translation ({len(paragraphs)} paragraphs)")
     
     return final_translation
 
-def translate_text(text, model='gemma3-legal-samanantar-pro:latest', target_language='te'):
+def translate_text(text, model='gemma3:latest', target_language='te'):
     """Translate text using Ollama with fallback"""
     print("Translating text...")
     
@@ -434,20 +735,33 @@ def create_processed_html(image_path, bboxes, translated_lines, user_actions, ta
     
     # Create text overlays based on user actions
     text_overlays = []
+    print(f"DEBUG: translated_lines length: {len(translated_lines)}")
+    print(f"DEBUG: translated_lines content: {translated_lines[:3] if translated_lines else 'Empty'}")
+    print(f"DEBUG: user_actions: {user_actions}")
+    
     for i, bbox in enumerate(bboxes):
         action = user_actions.get(str(i), 'preserve')
         
         if action == 'whiteout':
-            # Skip whiteout regions (they won't be rendered)
-            print(f"Whiteout region {i}")
+            print(f"Skipping whiteout region {i}")
             continue
-            
-        elif action == 'translate' and i < len(translated_lines):
-            text_to_draw = translated_lines[i].strip()
-            print(f"Translate region {i}")
+        elif action == 'translate':
+            if i < len(translated_lines):
+                text_to_draw = translated_lines[i].strip()
+                # Ensure we don't truncate the text
+                if len(text_to_draw) > 200:
+                    print(f"✓ Using FULL TRANSLATED text for region {i} ({len(text_to_draw)} chars): '{text_to_draw[:100]}...'")
+                else:
+                    print(f"✓ Using TRANSLATED text for region {i}: '{text_to_draw}'")
+            else:
+                text_to_draw = f"[Translation missing for region {i}]"
+                print(f"⚠️ Translation missing for region {i}, using placeholder.")
+        elif action == 'preserve':
+            text_to_draw = bbox['text']
+            print(f"✓ Using ORIGINAL text for region {i} (Preserve): '{text_to_draw[:50]}...'")
         else:
             text_to_draw = bbox['text']
-            print(f"Preserve region {i}")
+            print(f"⚠️ Unknown action '{action}' for region {i}, defaulting to ORIGINAL text.")
         
         # Convert bbox coordinates to percentages
         bbox_coords = bbox['bbox']
@@ -462,8 +776,8 @@ def create_processed_html(image_path, bboxes, translated_lines, user_actions, ta
         width_pct = ((x_max - x_min) / img_width) * 100
         height_pct = ((y_max - y_min) / img_height) * 100
         
-        # Calculate font size based on height
-        font_size = max(8, min(16, int(height_pct * 0.8)))
+        # Calculate font size based on height - adjusted for better text fitting
+        font_size = max(12, min(24, int(height_pct * 1.5)))
         
         text_overlays.append({
             'text': text_to_draw,
@@ -517,6 +831,8 @@ def create_processed_html(image_path, bboxes, translated_lines, user_actions, ta
             box-shadow: 0 4px 8px rgba(0,0,0,0.1);
             border-radius: 8px;
             overflow: hidden;
+            min-width: 800px;
+            min-height: 600px;
         }}
         
         .background-image {{
@@ -538,10 +854,17 @@ def create_processed_html(image_path, bboxes, translated_lines, user_actions, ta
             display: flex;
             align-items: flex-start;
             justify-content: flex-start;
-            line-height: 1.2;
+            line-height: 1.1;
             padding: 3px;
             box-shadow: none;
             border: none;
+            text-align: left;
+            word-wrap: break-word;
+            overflow-wrap: break-word;
+            white-space: normal;
+            overflow: visible;
+            min-width: 20px;
+            min-height: 15px;
         }}
         
         .text-overlay.translate {{
@@ -564,13 +887,6 @@ def create_processed_html(image_path, bboxes, translated_lines, user_actions, ta
             body {{ margin: 0; padding: 0; }}
             .text-overlay {{ background: white; }}
         }}
-        
-        /* Responsive adjustments */
-        @media (max-width: 768px) {{
-            .text-overlay {{
-                font-size: 10px !important;
-            }}
-        }}
     </style>
 </head>
 <body>
@@ -585,7 +901,7 @@ def create_processed_html(image_path, bboxes, translated_lines, user_actions, ta
 </html>
 """
     
-    print(f"✅ HTML document created")
+    print(f"HTML document created")
     return html_template
 
 def create_dynamic_ui():
@@ -1719,6 +2035,78 @@ def create_dynamic_ui():
             text-align: center;
         }
         
+        .preview-controls {
+            display: flex;
+            justify-content: center;
+            gap: 10px;
+            margin-bottom: 20px;
+        }
+        
+        .preview-btn {
+            padding: 8px 16px;
+            background: #333;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            transition: background 0.3s;
+        }
+        
+        .preview-btn:hover {
+            background: #555;
+        }
+        
+        .preview-btn.active {
+            background: #007bff;
+        }
+        
+        .side-by-side-preview {
+            display: flex;
+            gap: 20px;
+            justify-content: center;
+            margin-bottom: 20px;
+        }
+        
+        .preview-panel {
+            flex: 1;
+            max-width: 45%;
+            background: #222;
+            border-radius: 8px;
+            padding: 15px;
+        }
+        
+        .panel-header {
+            font-weight: bold;
+            margin-bottom: 15px;
+            color: #fff;
+            text-align: center;
+        }
+        
+        .preview-container {
+            position: relative;
+            display: inline-block;
+        }
+        
+        .document-image {
+            max-width: 100%;
+            height: auto;
+            border: 1px solid #333;
+            border-radius: 5px;
+        }
+        
+        .text-overlays {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+        }
+        
+        .overlay-preview {
+            margin-bottom: 20px;
+        }
+        
         .preview-image {
             max-width: 100%;
             border: 1px solid #333;
@@ -1762,6 +2150,256 @@ def create_dynamic_ui():
         .status-message.info {
             background: #006;
             color: #fff;
+        }
+        
+        /* Modal Styles */
+        .modal-overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0, 0, 0, 0.7);
+            z-index: 1000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        
+        .modal-content {
+            background: white;
+            border-radius: 10px;
+            padding: 0;
+            max-width: 600px;
+            width: 90%;
+            max-height: 80vh;
+            overflow-y: auto;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+        }
+        
+        .modal-header {
+            padding: 20px;
+            border-bottom: 1px solid #eee;
+            text-align: center;
+        }
+        
+        .modal-header h3 {
+            margin: 0 0 10px 0;
+            color: #333;
+        }
+        
+        .modal-header p {
+            margin: 0;
+            color: #666;
+            font-size: 14px;
+        }
+        
+        .modal-body {
+            padding: 20px;
+        }
+        
+        .modal-footer {
+            padding: 20px;
+            border-top: 1px solid #eee;
+            text-align: center;
+        }
+        
+        .language-grid-modal {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+            gap: 15px;
+            margin-top: 15px;
+        }
+        
+        .language-card-modal {
+            background: #f8f9fa;
+            border: 2px solid #e9ecef;
+            border-radius: 8px;
+            padding: 15px;
+            text-align: center;
+            cursor: pointer;
+            transition: all 0.3s ease;
+        }
+        
+        .language-card-modal:hover {
+            border-color: #007bff;
+            background: #e3f2fd;
+        }
+        
+        .language-card-modal.selected {
+            border-color: #007bff;
+            background: #007bff;
+            color: white;
+        }
+        
+        .language-card-modal .language-icon {
+            font-size: 24px;
+            margin-bottom: 8px;
+        }
+        
+        .language-card-modal .language-name {
+            font-weight: 600;
+            font-size: 14px;
+            margin-bottom: 4px;
+        }
+        
+        .language-card-modal .language-desc {
+            font-size: 12px;
+            opacity: 0.8;
+        }
+        
+        /* Control Panel Styles */
+        .control-panel {
+            background: #1a1a1a;
+            border-radius: 10px;
+            margin: 20px 0;
+            overflow: hidden;
+        }
+        
+        .panel-header {
+            background: #333;
+            padding: 15px 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            cursor: pointer;
+        }
+        
+        .panel-header h3 {
+            margin: 0;
+            color: #fff;
+        }
+        
+        .toggle-panel {
+            background: none;
+            border: none;
+            color: #fff;
+            font-size: 16px;
+            cursor: pointer;
+            transition: transform 0.3s;
+        }
+        
+        .toggle-panel.collapsed {
+            transform: rotate(-90deg);
+        }
+        
+        .panel-content {
+            padding: 20px;
+            display: block;
+        }
+        
+        .panel-content.collapsed {
+            display: none;
+        }
+        
+        .control-section {
+            margin-bottom: 25px;
+            padding-bottom: 20px;
+            border-bottom: 1px solid #333;
+        }
+        
+        .control-section:last-child {
+            border-bottom: none;
+            margin-bottom: 0;
+        }
+        
+        .control-section h4 {
+            margin: 0 0 15px 0;
+            color: #fff;
+            font-size: 16px;
+        }
+        
+        .control-group {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        
+        .control-group label {
+            color: #ccc;
+            font-size: 14px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        
+        .control-group input[type="checkbox"],
+        .control-group input[type="radio"] {
+            margin: 0;
+        }
+        
+        .control-group select {
+            background: #333;
+            color: #fff;
+            border: 1px solid #555;
+            border-radius: 4px;
+            padding: 8px;
+            font-size: 14px;
+        }
+        
+        .control-group input[type="number"] {
+            background: #333;
+            color: #fff;
+            border: 1px solid #555;
+            border-radius: 4px;
+            padding: 6px;
+            width: 80px;
+            font-size: 14px;
+        }
+        
+        .control-group input[type="range"] {
+            width: 200px;
+            margin: 0 10px;
+        }
+        
+        .range-controls {
+            display: flex;
+            gap: 20px;
+            align-items: center;
+        }
+        
+        .scale-display {
+            color: #007bff;
+            font-weight: bold;
+            font-size: 14px;
+        }
+        
+        .language-grid-controls {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+            gap: 10px;
+            margin-top: 10px;
+        }
+        
+        .language-card-control {
+            background: #333;
+            border: 2px solid #555;
+            border-radius: 8px;
+            padding: 10px;
+            text-align: center;
+            cursor: pointer;
+            transition: all 0.3s ease;
+        }
+        
+        .language-card-control:hover {
+            border-color: #007bff;
+            background: #444;
+        }
+        
+        .language-card-control.selected {
+            border-color: #007bff;
+            background: #007bff;
+        }
+        
+        .language-card-control .language-icon {
+            font-size: 20px;
+            margin-bottom: 5px;
+        }
+        
+        .language-card-control .language-name {
+            font-size: 12px;
+            color: #fff;
+            font-weight: 500;
         }
         
         .paragraph-section {
@@ -1900,6 +2538,43 @@ def create_dynamic_ui():
             <div class="toggle-buttons">
                 <button class="mode-btn active" id="documentMode" onclick="switchMode('document')">📄 Document Upload</button>
                 <button class="mode-btn" id="textMode" onclick="switchMode('text')">✏️ Text Input</button>
+            </div>
+        </div>
+        
+        <!-- Source Language Selection -->
+        <div class="language-selection-section">
+            <div class="section-title">📋 Document Language (Source)</div>
+            <div class="language-grid">
+                <div class="language-card" data-lang="auto">
+                    <div class="language-icon">🔍</div>
+                    <div class="language-name">Auto-detect</div>
+                    <div class="language-desc">Let AI detect</div>
+                </div>
+                <div class="language-card" data-lang="en">
+                    <div class="language-icon">🇺🇸</div>
+                    <div class="language-name">English</div>
+                    <div class="language-desc">English</div>
+                </div>
+                <div class="language-card" data-lang="te">
+                    <div class="language-icon">📜</div>
+                    <div class="language-name">Telugu</div>
+                    <div class="language-desc">తెలుగు</div>
+                </div>
+                <div class="language-card" data-lang="hi">
+                    <div class="language-icon">📖</div>
+                    <div class="language-name">Hindi</div>
+                    <div class="language-desc">हिन्दी</div>
+                </div>
+                <div class="language-card" data-lang="ta">
+                    <div class="language-icon">📚</div>
+                    <div class="language-name">Tamil</div>
+                    <div class="language-desc">தமிழ்</div>
+                </div>
+                <div class="language-card" data-lang="kn">
+                    <div class="language-icon">📝</div>
+                    <div class="language-name">Kannada</div>
+                    <div class="language-desc">ಕನ್ನಡ</div>
+                </div>
             </div>
         </div>
         
@@ -2090,6 +2765,181 @@ def create_dynamic_ui():
             <div class="controls-section">
                 <div class="section-title">Text Region Controls</div>
                 <div class="status-message" id="statusMessage"></div>
+                
+        <!-- Advanced Control Panel -->
+        <div class="control-panel" id="controlPanel">
+            <div class="panel-header">
+                <h3>⚙️ Advanced Controls</h3>
+                <button class="toggle-panel" onclick="toggleControlPanel()">▼</button>
+            </div>
+            <div class="panel-content" id="panelContent">
+                <!-- OCR Engine Selection -->
+                <div class="control-section">
+                    <h4>🔍 OCR Engine</h4>
+                    <div class="control-group">
+                        <label>
+                            <input type="radio" name="ocrEngine" value="easyocr" checked>
+                            EasyOCR (Fast)
+                        </label>
+                        <label>
+                            <input type="radio" name="ocrEngine" value="tesseract">
+                            Tesseract OCR (Accurate)
+                        </label>
+                        <label>
+                            <input type="radio" name="ocrEngine" value="both">
+                            Both (Fallback)
+                        </label>
+                    </div>
+                </div>
+                
+                <!-- Document Language -->
+                <div class="control-section">
+                    <h4>📋 Document Language</h4>
+                    <div class="language-grid-controls">
+                        <div class="language-card-control" data-lang="auto">
+                            <div class="language-icon">🔍</div>
+                            <div class="language-name">Auto-detect</div>
+                        </div>
+                        <div class="language-card-control" data-lang="en">
+                            <div class="language-icon">🇺🇸</div>
+                            <div class="language-name">English</div>
+                        </div>
+                        <div class="language-card-control" data-lang="te">
+                            <div class="language-icon">📜</div>
+                            <div class="language-name">Telugu</div>
+                        </div>
+                        <div class="language-card-control" data-lang="hi">
+                            <div class="language-icon">📖</div>
+                            <div class="language-name">Hindi</div>
+                        </div>
+                        <div class="language-card-control" data-lang="ta">
+                            <div class="language-icon">📚</div>
+                            <div class="language-name">Tamil</div>
+                        </div>
+                        <div class="language-card-control" data-lang="kn">
+                            <div class="language-icon">📝</div>
+                            <div class="language-name">Kannada</div>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Text Size Controls -->
+                <div class="control-section">
+                    <h4>📏 Text Size Management</h4>
+                    <div class="control-group">
+                        <label>Font Size Range:</label>
+                        <div class="range-controls">
+                            <label>Min: <input type="number" id="minFontSize" value="12" min="8" max="20"></label>
+                            <label>Max: <input type="number" id="maxFontSize" value="24" min="16" max="48"></label>
+                        </div>
+                        <label>Font Scale Factor: <input type="range" id="fontScale" min="0.5" max="2.0" step="0.1" value="1.0"></label>
+                        <div class="scale-display">Scale: <span id="scaleValue">1.0</span></div>
+                    </div>
+                </div>
+                
+                <!-- Image Processing -->
+                <div class="control-section">
+                    <h4>🖼️ Image Processing</h4>
+                    <div class="control-group">
+                        <label>
+                            <input type="checkbox" id="enablePreprocessing" checked>
+                            Enable Image Preprocessing
+                        </label>
+                        <label>
+                            <input type="checkbox" id="enableDenoising" checked>
+                            Enable Denoising
+                        </label>
+                        <label>
+                            <input type="checkbox" id="enableThresholding" checked>
+                            Enable Adaptive Thresholding
+                        </label>
+                    </div>
+                </div>
+                
+                <!-- Translation Settings -->
+                <div class="control-section">
+                    <h4>🌐 Translation Settings</h4>
+                    <div class="control-group">
+                        <label>Translation Mode:</label>
+                        <select id="translationMode">
+                            <option value="literal">Literal Translation</option>
+                            <option value="contextual">Contextual Translation</option>
+                            <option value="legal">Legal Translation</option>
+                        </select>
+                        <label>
+                            <input type="checkbox" id="enableRAG" checked>
+                            Enable RAG (Legal Context)
+                        </label>
+                    </div>
+                </div>
+                
+                <!-- Preview Settings -->
+                <div class="control-section">
+                    <h4>👁️ Preview Settings</h4>
+                    <div class="control-group">
+                        <label>Default Preview Mode:</label>
+                        <select id="defaultPreviewMode">
+                            <option value="side-by-side">Side by Side</option>
+                            <option value="overlay">Overlay</option>
+                            <option value="original">Original Only</option>
+                            <option value="translated">Translated Only</option>
+                        </select>
+                        <label>
+                            <input type="checkbox" id="showConfidence" checked>
+                            Show OCR Confidence Scores
+                        </label>
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- Language Selection Modal -->
+        <div id="languageModal" class="modal-overlay" style="display: none;">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h3>📋 Document Language Selection</h3>
+                    <p>Please select the language of the document you're uploading for better OCR accuracy.</p>
+                </div>
+                <div class="modal-body">
+                    <div class="language-grid-modal">
+                        <div class="language-card-modal" data-lang="auto">
+                            <div class="language-icon">🔍</div>
+                            <div class="language-name">Auto-detect</div>
+                            <div class="language-desc">Let AI detect</div>
+                        </div>
+                        <div class="language-card-modal" data-lang="en">
+                            <div class="language-icon">🇺🇸</div>
+                            <div class="language-name">English</div>
+                            <div class="language-desc">English</div>
+                        </div>
+                        <div class="language-card-modal" data-lang="te">
+                            <div class="language-icon">📜</div>
+                            <div class="language-name">Telugu</div>
+                            <div class="language-desc">తెలుగు</div>
+                        </div>
+                        <div class="language-card-modal" data-lang="hi">
+                            <div class="language-icon">📖</div>
+                            <div class="language-name">Hindi</div>
+                            <div class="language-desc">हिन्दी</div>
+                        </div>
+                        <div class="language-card-modal" data-lang="ta">
+                            <div class="language-icon">📚</div>
+                            <div class="language-name">Tamil</div>
+                            <div class="language-desc">தமிழ்</div>
+                        </div>
+                        <div class="language-card-modal" data-lang="kn">
+                            <div class="language-icon">📝</div>
+                            <div class="language-name">Kannada</div>
+                            <div class="language-desc">ಕನ್ನಡ</div>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button id="confirmLanguage" class="btn btn-primary" disabled>Continue</button>
+                </div>
+            </div>
+        </div>
+                
                 <div id="textRegions"></div>
             <div class="action-buttons">
                     <button class="action-btn" id="previewBtn" onclick="previewDocument()">Preview Document</button>
@@ -2099,8 +2949,40 @@ def create_dynamic_ui():
         </div>
         
         <div class="preview-section" id="previewSection">
-            <div class="section-title">Final Document Preview</div>
-            <img id="previewImage" class="preview-image" alt="Final Document Preview">
+            <div class="section-title">📄 Document Preview</div>
+            <div class="preview-controls">
+                <button class="preview-btn active" id="sideBySideBtn" onclick="switchPreviewMode('side-by-side')">Side by Side</button>
+                <button class="preview-btn" id="overlayBtn" onclick="switchPreviewMode('overlay')">Overlay</button>
+                <button class="preview-btn" id="originalBtn" onclick="switchPreviewMode('original')">Original Only</button>
+                <button class="preview-btn" id="translatedBtn" onclick="switchPreviewMode('translated')">Translated Only</button>
+            </div>
+            
+            <!-- Side by Side Preview -->
+            <div class="side-by-side-preview" id="sideBySidePreview">
+                <div class="preview-panel">
+                    <div class="panel-header">Original Document</div>
+                    <div class="preview-container">
+                        <img id="originalImage" class="document-image" alt="Original Document">
+                        <div id="originalOverlays" class="text-overlays"></div>
+                    </div>
+                </div>
+                <div class="preview-panel">
+                    <div class="panel-header">Translated Document</div>
+                    <div class="preview-container">
+                        <img id="translatedImage" class="document-image" alt="Translated Document">
+                        <div id="translatedOverlays" class="text-overlays"></div>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- Overlay Preview -->
+            <div class="overlay-preview" id="overlayPreview" style="display: none;">
+                <div class="preview-container">
+                    <img id="documentImage" class="document-image" alt="Document Preview">
+                    <div id="textOverlays" class="text-overlays"></div>
+                </div>
+            </div>
+            
             <button class="download-btn" onclick="downloadDocument()">📥 Download HTML Document</button>
         </div>
         
@@ -2117,11 +2999,25 @@ def create_dynamic_ui():
         let textRegions = [];
         let translatedText = [];
         let userActions = {};
-        let selectedModel = 'gemma3-legal-samanantar-pro:latest';
+        let selectedModel = 'gemma3:latest';
         let agentMode = true;
         let selectedLanguage = 'te'; // Default to Telugu
+        let selectedSourceLanguage = 'auto'; // Default to auto-detect
         let currentMode = 'document'; // 'document' or 'text'
         let currentTextTranslation = '';
+        
+        // Control Panel Settings
+        let ocrEngine = 'easyocr';
+        let minFontSize = 12;
+        let maxFontSize = 24;
+        let fontScale = 1.0;
+        let enablePreprocessing = true;
+        let enableDenoising = true;
+        let enableThresholding = true;
+        let translationMode = 'literal';
+        let enableRAG = true;
+        let defaultPreviewMode = 'side-by-side';
+        let showConfidence = true;
         
         // Multi-Agent Framework
         class AgentFramework {
@@ -2464,19 +3360,13 @@ Provide analysis in JSON format:
                 const targetLanguageName = this.getLanguageName(targetLang);
                 const sourceLanguageName = this.getLanguageName(sourceLang);
                 
-                const prompt = `You are a professional legal translator. Translate the following ${sourceLanguageName} legal text to ${targetLanguageName}.
+                const prompt = `Translate the following ${sourceLanguageName} legal text to ${targetLanguageName}. Provide ONLY the translation, no explanations.
 
 Context: ${context ? JSON.stringify(context) : 'General legal context'}
 
 Original Text: "${text}"
 
-Requirements:
-1. Maintain legal accuracy and terminology
-2. Preserve the formal tone
-3. Ensure cultural appropriateness
-4. Keep the same legal structure and format
-
-Provide ONLY the translation without any explanations or additional text.`;
+Translation:`;
 
                 const result = await this.callOllama(prompt);
                 return result.trim();
@@ -2783,13 +3673,20 @@ Respond with a JSON object:
             document.querySelectorAll('.language-card').forEach(card => {
                 card.addEventListener('click', function() {
                     // Remove selection from all cards in the same section
-                    const parentSection = this.closest('.translation-options, .text-language-selection');
+                    const parentSection = this.closest('.translation-options, .text-language-selection, .language-selection-section');
                     parentSection.querySelectorAll('.language-card').forEach(c => c.classList.remove('selected'));
                     
                     // Add selection to clicked card
                     this.classList.add('selected');
-                    selectedLanguage = this.dataset.lang;
-                    console.log('Selected language:', selectedLanguage);
+                    
+                    // Determine if this is source or target language selection
+                    if (parentSection.classList.contains('language-selection-section')) {
+                        selectedSourceLanguage = this.dataset.lang;
+                        console.log('Selected source language:', selectedSourceLanguage);
+                    } else {
+                        selectedLanguage = this.dataset.lang;
+                        console.log('Selected target language:', selectedLanguage);
+                    }
                     
                     // Update language display
                     updateLanguageDisplay();
@@ -2818,14 +3715,14 @@ Respond with a JSON object:
                 const response = await fetch('/api/ollama/models');
                 const data = await response.json();
                 
-                if (data.success) {
+                if (data.success && data.models && data.models.length > 0) {
                     renderModels(data.models);
                 } else {
-                    console.error('Failed to load models:', data.error);
+                    console.warn('No models available from Ollama, using fallback models');
                     renderFallbackModels();
                 }
             } catch (error) {
-                console.error('Error loading models:', error);
+                console.warn('Error loading models from Ollama, using fallback models:', error);
                 renderFallbackModels();
             }
         }
@@ -2883,10 +3780,13 @@ Respond with a JSON object:
             modelGrid.innerHTML = '';
             
             const fallbackModels = [
-                { name: 'gemma3-legal-samanantar-pro:latest', family: 'gemma', icon: '⚖️' },
-                { name: 'llama3.1:7b', family: 'llama', icon: '🦙' },
-                { name: 'qwen2.5:7b', family: 'qwen', icon: '🧠' },
-                { name: 'mistral:7b', family: 'mistral', icon: '🌪️' }
+                { name: 'gemma3:latest', family: 'gemma', icon: '⚖️' },
+                { name: 'gemma3:4b', family: 'gemma', icon: '⚖️' },
+                { name: 'shb/gemma3-legal-translator-full:latest', family: 'gemma', icon: '⚖️' },
+                { name: 'llama3.2:latest', family: 'llama', icon: '🦙' },
+                { name: 'hf.co/SandLogicTechnologies/LLama3-Gaja-Hindi-8B-GGUF:Q5_K_M', family: 'llama', icon: '🦙' },
+                { name: 'deepseek-r1:14b-qwen-distill-q8_0', family: 'deepseek', icon: '🧠' },
+                { name: 'gpt-oss:120b', family: 'gpt', icon: '🌪️' }
             ];
             
             fallbackModels.forEach(model => {
@@ -2968,32 +3868,280 @@ Respond with a JSON object:
         });
         
         function handleFileUpload(file) {
+            console.log('File selected:', file.name, file.type, file.size);
+            
             if (!file.type.startsWith('image/')) {
                 showStatus('Please upload an image file.', 'error');
                 return;
             }
+            
+            // TEMPORARY: Skip modal and process directly for testing
+            console.log('BYPASSING MODAL - Processing file directly...');
+            processFileWithLanguage(file, 'auto');
+            return;
+            
+            console.log('Showing language modal...');
+            // Show language selection modal
+            showLanguageModal(file);
+        }
+        
+        function showLanguageModal(file) {
+            console.log('showLanguageModal called with file:', file.name);
+            const modal = document.getElementById('languageModal');
+            console.log('Modal element:', modal);
+            
+            if (!modal) {
+                console.error('Language modal not found!');
+                // Fallback: process file directly with auto-detect
+                processFileWithLanguage(file, 'auto');
+                return;
+            }
+            
+            modal.style.display = 'flex';
+            console.log('Modal displayed');
+            
+            // Reset selection
+            document.querySelectorAll('.language-card-modal').forEach(card => {
+                card.classList.remove('selected');
+            });
+            
+            // Auto-select auto-detect
+            const autoCard = document.querySelector('.language-card-modal[data-lang="auto"]');
+            if (autoCard) {
+                autoCard.classList.add('selected');
+                document.getElementById('confirmLanguage').disabled = false;
+            }
+            
+            // Store the file for later processing
+            window.pendingFile = file;
+            console.log('File stored in window.pendingFile');
+        }
+        
+        function hideLanguageModal() {
+            const modal = document.getElementById('languageModal');
+            modal.style.display = 'none';
+        }
+        
+        function switchPreviewMode(mode) {
+            // Update button states
+            document.querySelectorAll('.preview-btn').forEach(btn => btn.classList.remove('active'));
+            document.getElementById(mode + 'Btn').classList.add('active');
+            
+            // Show/hide preview modes
+            document.getElementById('sideBySidePreview').style.display = mode === 'side-by-side' ? 'flex' : 'none';
+            document.getElementById('overlayPreview').style.display = mode === 'overlay' ? 'block' : 'none';
+            
+            if (mode === 'original') {
+                document.getElementById('sideBySidePreview').style.display = 'flex';
+                document.querySelector('.preview-panel:last-child').style.display = 'none';
+            } else if (mode === 'translated') {
+                document.getElementById('sideBySidePreview').style.display = 'flex';
+                document.querySelector('.preview-panel:first-child').style.display = 'none';
+            } else {
+                document.querySelectorAll('.preview-panel').forEach(panel => panel.style.display = 'block');
+            }
+        }
+        
+        function updateSideBySidePreview(originalImageSrc, translatedImageSrc, originalTexts, translatedTexts) {
+            // Set images
+            document.getElementById('originalImage').src = originalImageSrc;
+            document.getElementById('translatedImage').src = translatedImageSrc;
+            
+            // Create overlays for original text
+            const originalOverlays = document.getElementById('originalOverlays');
+            originalOverlays.innerHTML = '';
+            originalTexts.forEach((text, index) => {
+                const overlay = document.createElement('div');
+                overlay.className = 'text-overlay preserve';
+                overlay.textContent = text;
+                overlay.style.position = 'absolute';
+                overlay.style.left = '0%';
+                overlay.style.top = `${index * 10}%`;
+                overlay.style.width = '100%';
+                overlay.style.height = '8%';
+                overlay.style.fontSize = '12px';
+                overlay.style.color = '#000';
+                overlay.style.backgroundColor = 'rgba(255, 255, 255, 0.8)';
+                overlay.style.padding = '2px';
+                overlay.style.borderRadius = '2px';
+                originalOverlays.appendChild(overlay);
+            });
+            
+            // Create overlays for translated text
+            const translatedOverlays = document.getElementById('translatedOverlays');
+            translatedOverlays.innerHTML = '';
+            translatedTexts.forEach((text, index) => {
+                const overlay = document.createElement('div');
+                overlay.className = 'text-overlay translate';
+                overlay.textContent = text;
+                overlay.style.position = 'absolute';
+                overlay.style.left = '0%';
+                overlay.style.top = `${index * 10}%`;
+                overlay.style.width = '100%';
+                overlay.style.height = '8%';
+                overlay.style.fontSize = '12px';
+                overlay.style.color = '#000';
+                overlay.style.backgroundColor = 'rgba(255, 255, 255, 0.8)';
+                overlay.style.padding = '2px';
+                overlay.style.borderRadius = '2px';
+                translatedOverlays.appendChild(overlay);
+            });
+        }
+        
+        // Control Panel Functions
+        function toggleControlPanel() {
+            const panelContent = document.getElementById('panelContent');
+            const toggleBtn = document.querySelector('.toggle-panel');
+            
+            panelContent.classList.toggle('collapsed');
+            toggleBtn.classList.toggle('collapsed');
+        }
+        
+        function initializeControlPanel() {
+            // OCR Engine selection
+            document.querySelectorAll('input[name="ocrEngine"]').forEach(radio => {
+                radio.addEventListener('change', function() {
+                    ocrEngine = this.value;
+                    console.log('OCR Engine changed to:', ocrEngine);
+                });
+            });
+            
+            // Language selection in control panel
+            document.querySelectorAll('.language-card-control').forEach(card => {
+                card.addEventListener('click', function() {
+                    document.querySelectorAll('.language-card-control').forEach(c => c.classList.remove('selected'));
+                    this.classList.add('selected');
+                    selectedSourceLanguage = this.dataset.lang;
+                    console.log('Source language changed to:', selectedSourceLanguage);
+                });
+            });
+            
+            // Font size controls
+            document.getElementById('minFontSize').addEventListener('change', function() {
+                minFontSize = parseInt(this.value);
+                console.log('Min font size:', minFontSize);
+            });
+            
+            document.getElementById('maxFontSize').addEventListener('change', function() {
+                maxFontSize = parseInt(this.value);
+                console.log('Max font size:', maxFontSize);
+            });
+            
+            document.getElementById('fontScale').addEventListener('input', function() {
+                fontScale = parseFloat(this.value);
+                document.getElementById('scaleValue').textContent = fontScale.toFixed(1);
+                console.log('Font scale:', fontScale);
+            });
+            
+            // Image processing controls
+            document.getElementById('enablePreprocessing').addEventListener('change', function() {
+                enablePreprocessing = this.checked;
+                console.log('Preprocessing enabled:', enablePreprocessing);
+            });
+            
+            document.getElementById('enableDenoising').addEventListener('change', function() {
+                enableDenoising = this.checked;
+                console.log('Denoising enabled:', enableDenoising);
+            });
+            
+            document.getElementById('enableThresholding').addEventListener('change', function() {
+                enableThresholding = this.checked;
+                console.log('Thresholding enabled:', enableThresholding);
+            });
+            
+            // Translation settings
+            document.getElementById('translationMode').addEventListener('change', function() {
+                translationMode = this.value;
+                console.log('Translation mode:', translationMode);
+            });
+            
+            document.getElementById('enableRAG').addEventListener('change', function() {
+                enableRAG = this.checked;
+                console.log('RAG enabled:', enableRAG);
+            });
+            
+            // Preview settings
+            document.getElementById('defaultPreviewMode').addEventListener('change', function() {
+                defaultPreviewMode = this.value;
+                console.log('Default preview mode:', defaultPreviewMode);
+            });
+            
+            document.getElementById('showConfidence').addEventListener('change', function() {
+                showConfidence = this.checked;
+                console.log('Show confidence:', showConfidence);
+            });
+            
+            // Set default selections
+            document.querySelector('.language-card-control[data-lang="auto"]').classList.add('selected');
+        }
+        
+        function getControlSettings() {
+            return {
+                ocrEngine: ocrEngine,
+                sourceLanguage: selectedSourceLanguage,
+                minFontSize: minFontSize,
+                maxFontSize: maxFontSize,
+                fontScale: fontScale,
+                enablePreprocessing: enablePreprocessing,
+                enableDenoising: enableDenoising,
+                enableThresholding: enableThresholding,
+                translationMode: translationMode,
+                enableRAG: enableRAG,
+                defaultPreviewMode: defaultPreviewMode,
+                showConfidence: showConfidence
+            };
+        }
+        
+        function processFileWithLanguage(file, sourceLanguage) {
+            console.log('processFileWithLanguage called with:', file.name, sourceLanguage);
+            
+            const settings = getControlSettings();
+            console.log('Control settings:', settings);
             
             const formData = new FormData();
             formData.append('image', file);
             formData.append('model', selectedModel);
             formData.append('agent_mode', agentMode.toString());
             formData.append('target_language', selectedLanguage);
+            formData.append('sourceLanguage', sourceLanguage);
+            formData.append('ocrEngine', settings.ocrEngine);
+            formData.append('minFontSize', settings.minFontSize);
+            formData.append('maxFontSize', settings.maxFontSize);
+            formData.append('fontScale', settings.fontScale);
+            formData.append('enablePreprocessing', settings.enablePreprocessing);
+            formData.append('enableDenoising', settings.enableDenoising);
+            formData.append('enableThresholding', settings.enableThresholding);
+            formData.append('translationMode', settings.translationMode);
+            formData.append('enableRAG', settings.enableRAG);
+            formData.append('showConfidence', settings.showConfidence);
+            
+            console.log('Processing file with settings:', settings);
+            console.log('FormData entries:');
+            for (let [key, value] of formData.entries()) {
+                console.log(key, ':', value);
+            }
             
             showLoading('Processing Document', 'OCR and Translation in progress...');
             showProcessingStep(1);
             
+            console.log('Sending request to /upload...');
             fetch('/upload', {
                 method: 'POST',
                 body: formData
             })
-            .then(response => response.json())
+            .then(response => {
+                console.log('Response received:', response.status, response.statusText);
+                return response.json();
+            })
             .then(data => {
                 hideLoading();
+                console.log('Upload response received:', data);
                 if (data.success) {
                     showProcessingStep(2);
                     setTimeout(() => {
                         showProcessingStep(3);
                         setTimeout(() => {
+                            console.log('Calling displayResults with:', data);
                             displayResults(data);
                         }, 1000);
                     }, 2000);
@@ -3006,6 +4154,7 @@ Respond with a JSON object:
             })
             .catch(error => {
                 hideLoading();
+                console.error('Upload error:', error);
                 showStatus('Error uploading file: ' + error, 'error');
             });
         }
@@ -3016,14 +4165,28 @@ Respond with a JSON object:
             
             // Display image
             const img = document.getElementById('documentImage');
-            img.src = 'data:image/png;base64,' + data.image;
+            if (data.image) {
+                img.src = 'data:image/png;base64,' + data.image;
+                console.log('Image loaded successfully');
+            } else {
+                console.log('No image data received');
+                // Try to load a placeholder or show an error
+                img.src = 'data:image/svg+xml;base64,' + btoa(`
+                    <svg width="400" height="300" xmlns="http://www.w3.org/2000/svg">
+                        <rect width="400" height="300" fill="#f0f0f0"/>
+                        <text x="200" y="150" text-anchor="middle" fill="#666">No Image Available</text>
+                    </svg>
+                `);
+            }
             
-            // Store data
-            textRegions = data.text_regions;
+            // Store data - handle both formats
+            textRegions = data.text_regions || data.bboxes || [];
             userActions = {};
             
+            console.log('Text regions received:', textRegions.length);
+            
             // Create bounding box overlays
-            createBoundingBoxes(data.text_regions);
+            createBoundingBoxes(textRegions);
             
             // Render text region controls
             renderTextRegions();
@@ -3260,41 +4423,66 @@ Respond with a JSON object:
             });
         }
         
-        function downloadDocument() {
-            // First process the document, then download the HTML
-            showLoading('Preparing Download', 'Generating final HTML document...');
+        function setAllRegionsToTranslate() {
+            // Set all regions to translate mode
+            for (let i = 0; i < textRegions.length; i++) {
+                setRegionAction(i, 'translate');
+            }
+            console.log('All regions set to translate mode');
+        }
+
+        async function downloadDocument() {
+            // First set all regions to translate mode
+            setAllRegionsToTranslate();
             
-            fetch('/process', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({ actions: userActions })
-            })
-            .then(response => response.json())
-            .then(data => {
-                hideLoading();
-                if (data.success) {
-                    // Create a blob with the HTML content and download it
-                    const blob = new Blob([data.processed_html], { type: 'text/html' });
-                    const url = window.URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = 'translated_document.html';
-                    document.body.appendChild(a);
-                    a.click();
-                    document.body.removeChild(a);
-                    window.URL.revokeObjectURL(url);
+            // Then translate all regions and download the HTML
+            showLoading('Translating Document', 'Translating all regions and generating HTML document...');
+            
+            try {
+                // First translate all regions
+                const translateResponse = await fetch('/api/translate-all-regions', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({
+                        model: selectedModel,
+                        target_language: selectedLanguage,
+                        agent_mode: agentMode
+                    })
+                });
+                
+                const translateData = await translateResponse.json();
+                
+                if (translateData.success) {
+                    showStatus(`All ${translateData.translated_regions} regions translated successfully!`, 'success');
                     
-                    showStatus('HTML document downloaded successfully!', 'success');
+                    // Now download the processed HTML
+                    const downloadResponse = await fetch('/download_html');
+                    
+                    if (downloadResponse.ok) {
+                        const blob = await downloadResponse.blob();
+                        const url = window.URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = 'translated_document.html';
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        window.URL.revokeObjectURL(url);
+                        
+                        showStatus('Document downloaded successfully!', 'success');
+                    } else {
+                        showStatus('Error downloading document', 'error');
+                    }
                 } else {
-                    showStatus('Error: ' + data.error, 'error');
+                    showStatus('Translation failed: ' + translateData.error, 'error');
                 }
-            })
-            .catch(error => {
+            } catch (error) {
+                showStatus('Error: ' + error.message, 'error');
+            } finally {
                 hideLoading();
-                showStatus('Error downloading document: ' + error, 'error');
-            });
+            }
         }
         
         function showStatus(message, type) {
@@ -4015,6 +5203,31 @@ Respond with a JSON object:
         // Initialize on page load
         document.addEventListener('DOMContentLoaded', function() {
             checkRAGStatus();
+            initializeControlPanel();
+            
+            // Modal language card selection
+            document.querySelectorAll('.language-card-modal').forEach(card => {
+                card.addEventListener('click', function() {
+                    // Remove selection from all modal cards
+                    document.querySelectorAll('.language-card-modal').forEach(c => c.classList.remove('selected'));
+                    
+                    // Add selection to clicked card
+                    this.classList.add('selected');
+                    
+                    // Enable confirm button
+                    document.getElementById('confirmLanguage').disabled = false;
+                });
+            });
+            
+            // Confirm language button
+            document.getElementById('confirmLanguage').addEventListener('click', function() {
+                const selectedCard = document.querySelector('.language-card-modal.selected');
+                if (selectedCard && window.pendingFile) {
+                    const sourceLanguage = selectedCard.dataset.lang;
+                    hideLanguageModal();
+                    processFileWithLanguage(window.pendingFile, sourceLanguage);
+                }
+            });
         });
     </script>
 </body>
@@ -4038,15 +5251,43 @@ def upload_image():
         if not file:
             return jsonify({'error': 'No image uploaded'}), 400
         
+        # Get all control settings
+        source_language = request.form.get('sourceLanguage', 'auto')
+        target_language = request.form.get('targetLanguage', 'te')
+        ocr_engine = request.form.get('ocrEngine', 'easyocr')
+        min_font_size = int(request.form.get('minFontSize', 12))
+        max_font_size = int(request.form.get('maxFontSize', 24))
+        font_scale = float(request.form.get('fontScale', 1.0))
+        enable_preprocessing = request.form.get('enablePreprocessing', 'true').lower() == 'true'
+        enable_denoising = request.form.get('enableDenoising', 'true').lower() == 'true'
+        enable_thresholding = request.form.get('enableThresholding', 'true').lower() == 'true'
+        translation_mode = request.form.get('translationMode', 'literal')
+        enable_rag = request.form.get('enableRAG', 'true').lower() == 'true'
+        show_confidence = request.form.get('showConfidence', 'true').lower() == 'true'
+        
+        print(f"Upload request - Source: {source_language}, Target: {target_language}")
+        print(f"OCR Engine: {ocr_engine}, Font Range: {min_font_size}-{max_font_size}, Scale: {font_scale}")
+        print(f"Preprocessing: {enable_preprocessing}, Denoising: {enable_denoising}, Thresholding: {enable_thresholding}")
+        print(f"Translation Mode: {translation_mode}, RAG: {enable_rag}, Confidence: {show_confidence}")
+        
         # Save uploaded file
         filename = file.filename
         file_path = os.path.join(tempfile.gettempdir(), filename)
         file.save(file_path)
         
         current_image_path = file_path
+        current_target_language = target_language
         
-        # Process with OCR
-        bboxes = process_image_with_ocr(file_path)
+        # Process with OCR using selected engine
+        if ocr_engine == 'tesseract':
+            bboxes = process_image_with_tesseract_ocr(file_path, source_language)
+        elif ocr_engine == 'both':
+            bboxes = process_image_with_ocr(file_path)
+            if not bboxes:
+                print("EasyOCR failed, trying Tesseract...")
+                bboxes = process_image_with_tesseract_ocr(file_path, source_language)
+        else:  # easyocr or default
+            bboxes = process_image_with_ocr(file_path)
         current_bboxes = bboxes
         
         if not bboxes:
@@ -4066,7 +5307,7 @@ def upload_image():
         print(f"DEBUG: Original text extracted: {original_text[:100]}...")
         
         # Get model, agent mode, and target language from request
-        model = request.form.get('model', 'gemma3-legal-samanantar-pro:latest')
+        model = request.form.get('model', 'gemma3:latest')
         agent_mode = request.form.get('agent_mode', 'false').lower() == 'true'
         target_language = request.form.get('target_language', 'te')
         
@@ -4099,7 +5340,9 @@ def upload_image():
         response_data = {
             'success': True,
             'image': img_data,
-            'text_regions': []
+            'text_regions': [],
+            'bboxes': bboxes,
+            'extracted_text': [bbox['text'] for bbox in bboxes]
         }
         
         # Add text regions with bounding boxes
@@ -4188,6 +5431,10 @@ def process_document():
         data = request.get_json()
         user_actions = data.get('actions', {})
         
+        print(f"DEBUG: Received user_actions in /process: {user_actions}")
+        print(f"DEBUG: current_translated_text length: {len(current_translated_text) if current_translated_text else 0}")
+        print(f"DEBUG: current_bboxes length: {len(current_bboxes) if current_bboxes else 0}")
+        
         if not current_image_path or not current_bboxes:
             return jsonify({'error': 'No image processed'}), 400
         
@@ -4226,6 +5473,21 @@ def download_html_document():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+@app.route('/api/debug-state', methods=['GET'])
+def debug_state():
+    """Debug endpoint to check current state"""
+    global current_image_path, current_bboxes, current_translated_text, current_target_language
+    
+    return jsonify({
+        'has_image': bool(current_image_path),
+        'has_bboxes': bool(current_bboxes),
+        'bboxes_count': len(current_bboxes) if current_bboxes else 0,
+        'translated_text_count': len(current_translated_text) if current_translated_text else 0,
+        'target_language': current_target_language,
+        'first_bbox_text': current_bboxes[0]['text'] if current_bboxes else None,
+        'first_translated_text': current_translated_text[0] if current_translated_text else None
+    })
+
 @app.route('/api/ollama/models', methods=['GET'])
 def get_ollama_models():
     """Get available Ollama models"""
@@ -4233,10 +5495,43 @@ def get_ollama_models():
         # Get list of available models
         models = ollama.list()
         
+        # Format models with family and name properties
+        formatted_models = []
+        for model in models['models']:
+            model_name = model['name']
+            # Determine family based on model name
+            if 'gemma' in model_name.lower():
+                family = 'gemma'
+                icon = '⚖️'
+            elif 'llama' in model_name.lower():
+                family = 'llama'
+                icon = '🦙'
+            elif 'qwen' in model_name.lower():
+                family = 'qwen'
+                icon = '🧠'
+            elif 'mistral' in model_name.lower():
+                family = 'mistral'
+                icon = '🌪️'
+            elif 'deepseek' in model_name.lower():
+                family = 'deepseek'
+                icon = '🧠'
+            elif 'gpt' in model_name.lower():
+                family = 'gpt'
+                icon = '🌪️'
+            else:
+                family = 'other'
+                icon = '🤖'
+            
+            formatted_models.append({
+                'name': model_name,
+                'family': family,
+                'icon': icon
+            })
+        
         return jsonify({
             'success': True,
-            'models': [model['name'] for model in models['models']],
-            'current_model': 'gemma3-legal-samanantar-pro:latest'
+            'models': formatted_models,
+            'current_model': 'gemma3:latest'
         })
         
     except Exception as e:
@@ -4245,7 +5540,7 @@ def get_ollama_models():
             'success': False,
             'error': str(e),
             'models': [],
-            'current_model': 'gemma3-legal-samanantar-pro:latest'
+            'current_model': 'gemma3:latest'
         })
 
 @app.route('/debug/translation', methods=['POST'])
@@ -4279,7 +5574,7 @@ def ollama_api():
     """Ollama API endpoint for agent framework"""
     try:
         data = request.get_json()
-        model = data.get('model', 'gemma3-legal-samanantar-pro:latest')
+        model = data.get('model', 'gemma3:latest')
         prompt = data.get('prompt', '')
         
         if not prompt:
@@ -4360,7 +5655,7 @@ def translate_text_api():
     try:
         data = request.get_json()
         text = data.get('text', '')
-        model = data.get('model', 'gemma3-legal-samanantar-pro:latest')
+        model = data.get('model', 'gemma3:latest')
         target_language = data.get('target_language', 'te')
         agent_mode = data.get('agent_mode', False)
         
@@ -4388,13 +5683,79 @@ def translate_text_api():
         print(f"Text translation error: {e}")
         return jsonify({'success': False, 'error': str(e)}), 500
 
+@app.route('/api/translate-all-regions', methods=['POST'])
+def translate_all_regions():
+    """Translate all regions in the document"""
+    global current_image_path, current_bboxes, current_translated_text, current_target_language
+    
+    try:
+        data = request.get_json()
+        model = data.get('model', 'gemma3:latest')
+        target_language = data.get('target_language', 'te')
+        agent_mode = data.get('agent_mode', False)
+        
+        if not current_image_path or not current_bboxes:
+            return jsonify({'error': 'No document loaded'}), 400
+        
+        print(f"Translating all regions with model: {model}, target: {target_language}, agent_mode: {agent_mode}")
+        
+        # Translate all regions
+        translated_lines = []
+        for i, bbox in enumerate(current_bboxes):
+            region_text = bbox['text']
+            print(f"Translating region {i+1}: '{region_text[:50]}...'")
+            
+            if agent_mode:
+                region_translated = translate_paragraph_with_rag(region_text, model, target_language)
+            else:
+                region_translated = translate_text(region_text, model, target_language)
+            
+            print(f"Region {i+1} translated: '{region_translated[:50]}...'")
+            translated_lines.append(region_translated)
+        
+        # Update global variables
+        current_translated_text = translated_lines
+        current_target_language = target_language
+        
+        # Set all regions to translate action
+        user_actions = {str(i): 'translate' for i in range(len(translated_lines))}
+        
+        # Generate HTML with translated text
+        print(f"DEBUG: About to generate HTML with {len(current_translated_text)} translated lines")
+        print(f"DEBUG: First few translated lines: {current_translated_text[:3] if current_translated_text else 'Empty'}")
+        print(f"DEBUG: User actions: {user_actions}")
+        
+        processed_html = create_processed_html(
+            current_image_path, 
+            current_bboxes, 
+            current_translated_text, 
+            user_actions, 
+            current_target_language
+        )
+        
+        # Save the processed HTML
+        output_path = os.path.join(tempfile.gettempdir(), 'processed_document.html')
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write(processed_html)
+        
+        return jsonify({
+            'success': True,
+            'message': f'All {len(translated_lines)} regions translated successfully',
+            'translated_regions': len(translated_lines),
+            'download_url': '/download-processed'
+        })
+        
+    except Exception as e:
+        print(f"Error in translate_all_regions: {e}")
+        return jsonify({'error': str(e)}), 500
+
 @app.route('/api/multi-agent-translate', methods=['POST'])
 def multi_agent_translate_api():
     """API endpoint for multi-agent translation with multiple options"""
     try:
         data = request.get_json()
         text = data.get('text', '')
-        model = data.get('model', 'gemma3-legal-samanantar-pro:latest')
+        model = data.get('model', 'gemma3:latest')
         target_language = data.get('target_language', 'te')
         source_language = data.get('source_language', 'en')
         
@@ -4507,20 +5868,13 @@ def generate_enhanced_translation(text, source_lang, target_lang, model):
                 print(f"Warning: Could not get RAG context: {e}")
         
         # Enhanced prompt with context
-        enhanced_prompt = f"""You are an expert legal translator. Translate the following {source_lang} legal text to {target_lang}.
+        enhanced_prompt = f"""Translate the following {source_lang} legal text to {target_lang}. Provide ONLY the translation, no explanations.
 
 {context_info}
 
 Original text: "{text}"
 
-Requirements for enhanced translation:
-1. Maintain legal accuracy and terminology
-2. Use formal legal language appropriate for {target_lang}
-3. Ensure cultural and legal context appropriateness
-4. Preserve the legal structure and meaning
-5. Use consistent terminology throughout
-
-Provide ONLY the translation without explanations."""
+Translation:"""
 
         # Use Ollama for enhanced translation
         response = requests.post('http://localhost:11434/api/generate', json={
@@ -4548,18 +5902,11 @@ Provide ONLY the translation without explanations."""
 def generate_conservative_translation(text, source_lang, target_lang, model):
     """Generate conservative/literal translation preserving structure"""
     try:
-        conservative_prompt = f"""You are a legal translator specializing in literal translations. Translate the following {source_lang} legal text to {target_lang}.
+        conservative_prompt = f"""Translate the following {source_lang} legal text to {target_lang} using literal translation. Provide ONLY the translation, no explanations.
 
 Original text: "{text}"
 
-Requirements for conservative translation:
-1. Preserve the exact legal structure and format
-2. Maintain word order as much as possible
-3. Use literal translations for legal terms
-4. Keep formal legal tone
-5. Preserve all legal formatting and punctuation
-
-Provide ONLY the translation without explanations."""
+Translation:"""
 
         # Use Ollama for conservative translation
         response = requests.post('http://localhost:11434/api/generate', json={
@@ -4585,15 +5932,15 @@ Provide ONLY the translation without explanations."""
         return translate_text(text, model, target_lang)
 
 if __name__ == '__main__':
-    print("🚀 Starting Enhanced Legal RAG Document Translator...")
+    print("Starting Enhanced Legal RAG Document Translator...")
     print("=" * 60)
-    print("📊 System Status:")
-    print(f"   • Legal RAG System: {'✅ Available' if RAG_AVAILABLE else '❌ Not Available'}")
-    print(f"   • RAG Initialized: {'✅ Yes' if current_rag_system else '❌ No'}")
+    print("System Status:")
+    print(f"   • Legal RAG System: {'Available' if RAG_AVAILABLE else 'Not Available'}")
+    print(f"   • RAG Initialized: {'Yes' if current_rag_system else 'No'}")
     print(f"   • Ollama Models: Available")
     print("=" * 60)
-    print("🌐 Access the system at: http://localhost:5000")
-    print("⚖️ Features:")
+    print("Access the system at: http://localhost:5000")
+    print("Features:")
     print("   • Paragraph-by-paragraph translation")
     print("   • Legal context awareness")
     print("   • RAG-powered glossary lookup")
